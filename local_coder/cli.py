@@ -18,7 +18,7 @@ from local_coder.client import (
     resolve_api_key,
     validate_base_url,
 )
-from local_coder.endpoint import OLLAMA, locate_server
+from local_coder.endpoint import DEFAULT_HOSTS, OLLAMA, OOGABOOGA, locate_server
 from local_coder.gguf import find_llama_server, start_gguf_server, validate_gguf
 from local_coder.loop import AgentResult, run_agent
 from local_coder.picker import PickerError, pick_gguf_file
@@ -113,6 +113,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  local-coder --api-host 192.168.1.20 --api-kind llama --model qwen "
             "--project ~/src/demo "
             '"Create hello.py that prints hello"\n'
+            "  local-coder --api-kind oogabooga --model my-model --project ~/src/demo "
+            '"Create hello.py that prints hello"\n'
             "\n"
             "Set CODER_API_KEY for hosted models. OPENAI_API_KEY is used only for api.openai.com.\n"
             "The base URL is an OpenAI-compatible /v1 root, and the model must support tool calls.\n"
@@ -125,17 +127,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-url", help="OpenAI-compatible base URL, for example https://api.openai.com/v1.")
     parser.add_argument(
         "--api-host",
-        help="IP or hostname of an Ollama or llama.cpp server that is already running.",
+        help="IP or hostname of an Ollama, llama.cpp, or Oogabooga server that is already running. Oogabooga defaults to 127.0.0.1.",
     )
     parser.add_argument(
         "--api-port",
         type=int,
-        help="Port of that server. Ollama defaults to 11434 and llama.cpp to 8080.",
+        help="Port of that server. Ollama defaults to 11434, llama.cpp to 8080, and Oogabooga to 5000.",
     )
     parser.add_argument(
         "--api-kind",
-        choices=("ollama", "llama"),
-        help="Which API that server speaks: ollama (default) or llama.",
+        choices=("ollama", "llama", "oogabooga"),
+        help="Which API that server speaks: ollama (default), llama, or oogabooga.",
     )
     parser.add_argument("--gguf", help="Path to a local .gguf model. llama-server runs it for this session.")
     parser.add_argument(
@@ -217,7 +219,10 @@ def resolve_config(
         api_key = None if args.no_api_key else resolve_api_key(base_url, environ)
         gguf_path = None
         if not preset_id:
-            preset_id = "ollama" if api_location.kind == OLLAMA else None
+            if api_location.kind == OLLAMA:
+                preset_id = "ollama"
+            elif api_location.kind == OOGABOOGA:
+                preset_id = "oogabooga"
     else:
         explicit_gguf = _first(args.gguf, environ.get("CODER_GGUF"))
         gguf_path, model, base_url, api_key, preset_id = _resolve_local_or_preset(
@@ -284,6 +289,7 @@ def should_open_gui(args, environ: dict[str, str]) -> bool:
             getattr(args, "model", None),
             getattr(args, "base_url", None),
             getattr(args, "api_host", None),
+            getattr(args, "api_kind", None),
             getattr(args, "gguf", None),
             getattr(args, "gguf_picker", False),
             getattr(args, "project", None),
@@ -353,10 +359,14 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _api_location(args):
+    kind = args.api_kind or OLLAMA
     host = _first(getattr(args, "api_host", None))
     if not host:
+        host = DEFAULT_HOSTS.get(kind)
+    if not host:
+        if args.api_kind:
+            raise ConfigError("pass --api-host with --api-kind")
         return None
-    kind = args.api_kind or OLLAMA
     try:
         return locate_server(host, port=args.api_port, kind=kind)
     except ModelError as exc:

@@ -71,6 +71,13 @@ class EndpointTests(unittest.TestCase):
         located = locate_server("10.0.0.8", kind="llama")
         self.assertEqual(located.base_url, "http://10.0.0.8:8080/v1")
 
+    def test_oogabooga_defaults_to_port_5000(self):
+        located = locate_server("127.0.0.1", kind="oogabooga")
+        self.assertEqual(located.origin, "http://127.0.0.1:5000")
+        self.assertEqual(located.base_url, "http://127.0.0.1:5000/v1")
+        from_url = locate_server("http://127.0.0.1:5000/v1", kind="oogabooga")
+        self.assertEqual(from_url.base_url, "http://127.0.0.1:5000/v1")
+
     def test_address_can_include_a_port_or_a_url(self):
         with_port = locate_server("192.168.1.20:9000")
         self.assertEqual(with_port.port, 9000)
@@ -102,6 +109,8 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(list_server_models(ollama), ["qwen2.5-coder:7b", "llama3.1:latest"])
         llama = locate_server(host, port=port, kind="llama")
         self.assertEqual(list_server_models(llama), ["qwen2.5-coder"])
+        textgen = locate_server(host, port=port, kind="oogabooga")
+        self.assertEqual(list_server_models(textgen), ["qwen2.5-coder"])
 
     def test_cli_points_at_a_remote_ollama_without_an_api_key(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,6 +153,20 @@ class EndpointTests(unittest.TestCase):
             )
             config = resolve_config(args, environ={}, isatty=False, prompter=None)
         self.assertEqual(config.base_url, "http://10.1.2.3:8080/v1")
+
+    def test_cli_oogabooga_uses_the_local_textgen_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "work"
+            project.mkdir()
+            args = build_parser().parse_args(
+                ["--api-kind", "oogabooga", "--model", "my-model", "--project", str(project), "Create hello.py"]
+            )
+            config = resolve_config(args, environ={}, isatty=False, prompter=None)
+        self.assertEqual(config.base_url, "http://127.0.0.1:5000/v1")
+        self.assertEqual(config.model, "my-model")
+        self.assertIsNone(config.api_key)
+        self.assertEqual(config.preset, "oogabooga")
+        self.assertFalse(should_open_gui(args, {"DISPLAY": ":0"}))
 
     def test_cli_rejects_mixing_the_ip_with_a_base_url_or_a_gguf_file(self):
         args = build_parser().parse_args(

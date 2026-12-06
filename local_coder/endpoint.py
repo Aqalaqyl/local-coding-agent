@@ -1,4 +1,4 @@
-"""Turn an IP address into the API of a running Ollama or llama.cpp server."""
+"""Turn an IP address into the API of a running Ollama, llama.cpp, or Oogabooga server."""
 
 from __future__ import annotations
 
@@ -13,8 +13,11 @@ from local_coder.client import ModelError
 
 OLLAMA = "ollama"
 LLAMA = "llama"
-KINDS = (OLLAMA, LLAMA)
-DEFAULT_PORTS = {OLLAMA: 11434, LLAMA: 8080}
+OOGABOOGA = "oogabooga"
+KINDS = (OLLAMA, LLAMA, OOGABOOGA)
+DEFAULT_PORTS = {OLLAMA: 11434, LLAMA: 8080, OOGABOOGA: 5000}
+DEFAULT_HOSTS = {OOGABOOGA: "127.0.0.1"}
+KIND_LABELS = {OLLAMA: "Ollama", LLAMA: "llama.cpp", OOGABOOGA: "Oogabooga"}
 
 
 @dataclass(frozen=True)
@@ -48,11 +51,11 @@ def locate_server(address: str, *, port: int | None = None, kind: str = OLLAMA) 
 
     ``address`` may be an IP, a hostname, ``ip:port``, or an ``http(s)`` URL.
     ``port`` overrides a port written in ``address``. When neither is set,
-    Ollama uses port 11434 and llama.cpp uses port 8080.
+    Ollama uses port 11434, llama.cpp uses port 8080, and Oogabooga uses port 5000.
     """
 
     if kind not in KINDS:
-        raise ModelError("choose Ollama or llama.cpp for the API server")
+        raise ModelError("choose Ollama, llama.cpp, or Oogabooga for the API server")
     text = (address or "").strip()
     if not text:
         raise ModelError("enter the IP address of the API server")
@@ -87,6 +90,7 @@ def list_server_models(location: ServerLocation, *, timeout: float = 3) -> list[
     if location.kind == OLLAMA:
         url = f"{location.origin}/api/tags"
     else:
+        # llama.cpp and Oogabooga textgen both speak the OpenAI /v1/models API.
         url = f"{location.base_url}/models"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
