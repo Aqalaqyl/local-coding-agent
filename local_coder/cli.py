@@ -18,6 +18,7 @@ from local_coder.client import (
     resolve_api_key,
     validate_base_url,
 )
+from local_coder.endpoint import OLLAMA, locate_server
 from local_coder.gguf import find_llama_server, start_gguf_server, validate_gguf
 from local_coder.loop import AgentResult, run_agent
 from local_coder.picker import PickerError, pick_gguf_file
@@ -74,13 +75,16 @@ def load_saved(path: Path) -> dict:
 
 def save_saved(path: Path, config: RunConfig) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "model": None if config.gguf_path else config.model,
-        "base_url": None if config.gguf_path else config.base_url,
-        "project": str(config.project),
-        "preset": config.preset,
-        "gguf": str(config.gguf_path) if config.gguf_path else None,
-    }
+    payload = load_saved(path)
+    payload.update(
+        {
+            "model": None if config.gguf_path else config.model,
+            "base_url": None if config.gguf_path else config.base_url,
+            "project": str(config.project),
+            "preset": config.preset,
+            "gguf": str(config.gguf_path) if config.gguf_path else None,
+        }
+    )
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
@@ -104,6 +108,11 @@ def build_parser() -> argparse.ArgumentParser:
             '"Create hello.py that prints hello"\n'
             "  local-coder --gguf-picker --project ~/src/demo "
             '"Create hello.py that prints hello"\n'
+            "  local-coder --api-host 192.168.1.20 --model qwen2.5-coder:7b --project ~/src/demo "
+            '"Create hello.py that prints hello"\n'
+            "  local-coder --api-host 192.168.1.20 --api-kind llama --model qwen "
+            "--project ~/src/demo "
+            '"Create hello.py that prints hello"\n'
             "\n"
             "Set CODER_API_KEY for hosted models. OPENAI_API_KEY is used only for api.openai.com.\n"
             "The base URL is an OpenAI-compatible /v1 root, and the model must support tool calls.\n"
@@ -114,6 +123,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preset", help="Model preset id. See --list-presets.")
     parser.add_argument("--model", help="Model id sent to the endpoint.")
     parser.add_argument("--base-url", help="OpenAI-compatible base URL, for example https://api.openai.com/v1.")
+    parser.add_argument(
+        "--api-host",
+        help="IP or hostname of an Ollama or llama.cpp server that is already running.",
+    )
+    parser.add_argument(
+        "--api-port",
+        type=int,
+        help="Port of that server. Ollama defaults to 11434 and llama.cpp to 8080.",
+    )
+    parser.add_argument(
+        "--api-kind",
+        choices=("ollama", "llama"),
+        help="Which API that server speaks: ollama (default) or llama.",
+    )
     parser.add_argument("--gguf", help="Path to a local .gguf model. llama-server runs it for this session.")
     parser.add_argument(
         "--gguf-picker",
@@ -178,70 +201,36 @@ def resolve_config(
         known = ", ".join(item.id for item in PRESETS)
         raise ConfigError(f"unknown preset {preset_id}. Presets: {known}")
 
-    explicit_gguf = _first(args.gguf, environ.get("CODER_GGUF"))
-    if args.gguf_picker or explicit_gguf or (preset and preset.local_gguf):
-        if args.model or args.base_url:
-            raise ConfigError("a GGUF file replaces --model and --base-url")
-        preset = preset_by_id("gguf")
-        preset_id = "gguf"
-    else:
+    api_location = _api_location(args)
+    if api_location is not None:
+        if args.gguf or args.gguf_picker or _first(environ.get("CODER_GGUF")) or (preset and preset.local_gguf):
+            raise ConfigError("an API server replaces a local GGUF file")
+        if args.base_url:
+            raise ConfigError("pass --api-host or --base-url, not both")
         model = _first(args.model, preset.model if preset else None, environ.get("CODER_MODEL"))
-        base_url = _first(args.base_url, preset.base_url if preset else None, environ.get("CODER_BASE_URL"))
-        if preset is not None:
-            if not model and isatty:
-                model = _ask(prompter, "Model id", _saved_str(saved, "model"))
-            if not base_url and isatty:
-                base_url = _ask(prompter, "Base URL", _saved_str(saved, "base_url") or "https://api.openai.com/v1")
-        elif (not model or not base_url) and isatty:
-            chosen_id, model, base_url = _prompt_model(
-                prompter,
-                model,
-                base_url,
-                _saved_str(saved, "preset"),
-                _saved_str(saved, "model"),
-                _saved_str(saved, "base_url"),
-            )
-            preset_id = chosen_id
-            preset = preset_by_id(chosen_id) if chosen_id else None
-            if preset and preset.local_gguf:
-                explicit_gguf = None
-
-    gguf_path: Path | None = None
-    if preset and preset.local_gguf:
-        gguf_path = _select_gguf(
-            explicit=explicit_gguf,
-            force_picker=bool(args.gguf_picker),
-            saved_gguf=_saved_str(saved, "gguf"),
-            isatty=isatty,
-            prompter=prompter,
-            file_picker=file_picker or pick_gguf_file,
-        )
-        model = gguf_path.stem
-        base_url = ""
-        api_key = None
-    else:
+        if not model and isatty:
+            model = _ask(prompter, "Model id", _saved_str(saved, "model"))
         if not model or not str(model).strip():
-            raise ConfigError("a model is required. Pass --model or --preset, or run in a terminal to choose one.")
-        if not base_url or not str(base_url).strip():
-            raise ConfigError("a base URL is required. Pass --base-url or --preset.")
-        try:
-            base_url = validate_base_url(str(base_url))
-        except ModelError as exc:
-            raise ConfigError(str(exc)) from exc
+            raise ConfigError("a model is required. Pass --model.")
         model = str(model).strip()
-        if args.no_api_key:
-            api_key = None
-        else:
-            api_key = resolve_api_key(base_url, environ)
-            if api_key is None and not host_is_loopback(base_url):
-                if not isatty:
-                    raise ConfigError(
-                        "an API key is required. Set CODER_API_KEY. "
-                        "OPENAI_API_KEY is used only for api.openai.com."
-                    )
-                api_key = prompter.secret("API key: ").strip()
-                if not api_key:
-                    raise ConfigError("an API key is required")
+        base_url = api_location.base_url
+        api_key = None if args.no_api_key else resolve_api_key(base_url, environ)
+        gguf_path = None
+        if not preset_id:
+            preset_id = "ollama" if api_location.kind == OLLAMA else None
+    else:
+        explicit_gguf = _first(args.gguf, environ.get("CODER_GGUF"))
+        gguf_path, model, base_url, api_key, preset_id = _resolve_local_or_preset(
+            args,
+            environ,
+            isatty,
+            prompter,
+            file_picker,
+            saved,
+            preset,
+            preset_id,
+            explicit_gguf,
+        )
 
     project_text = _first(args.project, environ.get("CODER_PROJECT"))
     if not project_text:
@@ -294,6 +283,7 @@ def should_open_gui(args, environ: dict[str, str]) -> bool:
             getattr(args, "preset", None),
             getattr(args, "model", None),
             getattr(args, "base_url", None),
+            getattr(args, "api_host", None),
             getattr(args, "gguf", None),
             getattr(args, "gguf_picker", False),
             getattr(args, "project", None),
@@ -360,6 +350,81 @@ def main(argv: list[str] | None = None) -> int:
             server.close()
     _print_result(result, quiet=config.quiet)
     return 0 if result.completed else 1
+
+
+def _api_location(args):
+    host = _first(getattr(args, "api_host", None))
+    if not host:
+        return None
+    kind = args.api_kind or OLLAMA
+    try:
+        return locate_server(host, port=args.api_port, kind=kind)
+    except ModelError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def _resolve_local_or_preset(args, environ, isatty, prompter, file_picker, saved, preset, preset_id, explicit_gguf):
+    if args.gguf_picker or explicit_gguf or (preset and preset.local_gguf):
+        if args.model or args.base_url:
+            raise ConfigError("a GGUF file replaces --model and --base-url")
+        preset = preset_by_id("gguf")
+        preset_id = "gguf"
+    else:
+        model = _first(args.model, preset.model if preset else None, environ.get("CODER_MODEL"))
+        base_url = _first(args.base_url, preset.base_url if preset else None, environ.get("CODER_BASE_URL"))
+        if preset is not None:
+            if not model and isatty:
+                model = _ask(prompter, "Model id", _saved_str(saved, "model"))
+            if not base_url and isatty:
+                base_url = _ask(prompter, "Base URL", _saved_str(saved, "base_url") or "https://api.openai.com/v1")
+        elif (not model or not base_url) and isatty:
+            chosen_id, model, base_url = _prompt_model(
+                prompter,
+                model,
+                base_url,
+                _saved_str(saved, "preset"),
+                _saved_str(saved, "model"),
+                _saved_str(saved, "base_url"),
+            )
+            preset_id = chosen_id
+            preset = preset_by_id(chosen_id) if chosen_id else None
+            if preset and preset.local_gguf:
+                explicit_gguf = None
+
+    if preset and preset.local_gguf:
+        gguf_path = _select_gguf(
+            explicit=explicit_gguf,
+            force_picker=bool(args.gguf_picker),
+            saved_gguf=_saved_str(saved, "gguf"),
+            isatty=isatty,
+            prompter=prompter,
+            file_picker=file_picker or pick_gguf_file,
+        )
+        return gguf_path, gguf_path.stem, "", None, preset_id
+
+    if not model or not str(model).strip():
+        raise ConfigError("a model is required. Pass --model or --preset, or run in a terminal to choose one.")
+    if not base_url or not str(base_url).strip():
+        raise ConfigError("a base URL is required. Pass --base-url or --preset.")
+    try:
+        base_url = validate_base_url(str(base_url))
+    except ModelError as exc:
+        raise ConfigError(str(exc)) from exc
+    model = str(model).strip()
+    if args.no_api_key:
+        api_key = None
+    else:
+        api_key = resolve_api_key(base_url, environ)
+        if api_key is None and not host_is_loopback(base_url):
+            if not isatty:
+                raise ConfigError(
+                    "an API key is required. Set CODER_API_KEY. "
+                    "OPENAI_API_KEY is used only for api.openai.com."
+                )
+            api_key = prompter.secret("API key: ").strip()
+            if not api_key:
+                raise ConfigError("an API key is required")
+    return None, model, base_url, api_key, preset_id
 
 
 def _open_model(config: RunConfig):
