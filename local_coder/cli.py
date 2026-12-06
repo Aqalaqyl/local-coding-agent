@@ -95,6 +95,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "examples:\n"
             "  local-coder\n"
+            "  local-coder --gui\n"
+            "  local-coder --cli\n"
             "  local-coder --list-presets\n"
             "  local-coder --preset ollama-qwen2.5-coder --project ~/src/demo "
             '--create-project "Create hello.py that prints hello"\n'
@@ -144,6 +146,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not send an API key. Use this for a local server that does not check one.",
     )
+    parser.add_argument("--gui", action="store_true", help="Open the setup window.")
+    parser.add_argument("--cli", action="store_true", help="Ask for setup in the terminal.")
     parser.add_argument("--list-presets", action="store_true", help="Print the model presets and exit.")
     parser.add_argument("--quiet", action="store_true", help="Print only the final summary.")
     parser.add_argument("--verbose", action="store_true", help="Print file contents the model asks to write.")
@@ -278,12 +282,42 @@ def resolve_config(
     )
 
 
+def should_open_gui(args, environ: dict[str, str]) -> bool:
+    """Open the setup window when a display is available and no CLI setup was given."""
+
+    if getattr(args, "cli", False):
+        return False
+    if getattr(args, "gui", False):
+        return True
+    if any(
+        (
+            getattr(args, "preset", None),
+            getattr(args, "model", None),
+            getattr(args, "base_url", None),
+            getattr(args, "gguf", None),
+            getattr(args, "gguf_picker", False),
+            getattr(args, "project", None),
+            getattr(args, "task_file", None),
+            getattr(args, "task", None),
+        )
+    ):
+        return False
+    return bool(environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY"))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.list_presets:
         print(format_preset_list())
         return 0
+    if args.gui and args.cli:
+        print("Pass --gui or --cli.", file=sys.stderr)
+        return 2
+    if should_open_gui(args, os.environ):
+        from local_coder.gui import launch_setup
+
+        return launch_setup()
     isatty = sys.stdin.isatty()
     try:
         config = resolve_config(args, environ=dict(os.environ), isatty=isatty, prompter=StdioPrompter())

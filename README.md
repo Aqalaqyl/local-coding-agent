@@ -6,15 +6,26 @@ It uses the Python standard library and talks to any server that implements the 
 
 ## Run it
 
-Python 3.11 or newer:
+Python 3.11 or newer. The setup window also needs Tk (`sudo apt install python3-tk` on Debian and Ubuntu).
 
 ```bash
 ./local-coder
 ```
 
-The same program is `python3 -m local_coder`.
+On a Linux desktop this opens the setup window. The same program is `python3 -m local_coder`. Use `./local-coder --cli` when you want the terminal prompts instead.
 
-With no extra arguments in a terminal, it asks you to:
+In the setup window:
+
+1. Browse to the Ollama folder, or browse to a `.gguf` model file.
+2. For Ollama, pick a model from the list the program found in that folder.
+3. Browse to the project folder. The agent reads and creates files there.
+4. Enter the task and click Start.
+
+Point the Ollama field at the folder that contains the `ollama` program, its `lib` directory, or its `models` directory. The program searches that folder and starts `ollama serve` when it is not already running. A normal install can also be `~/.ollama` when `ollama` is on `PATH`: the models are read from the folder you selected.
+
+The last folder, model, and project are remembered in `~/.config/local-coder/config.json`. The API key is not written there.
+
+With no extra arguments in a terminal that has no display, it asks you to:
 
 1. Choose a model preset, or type a model id and a base URL.
 2. Enter an API key when the endpoint is not on your machine. The key is not saved.
@@ -133,6 +144,8 @@ The project directory cannot be `/` or a system directory such as `/etc`, `/usr/
 --quiet               Summary only
 --verbose             Show created file contents
 --list-presets        Show models and exit
+--gui                 Open the setup window
+--cli                 Use terminal prompts on a desktop
 --gguf PATH           Run this .gguf file with llama-server
 --gguf-picker         Open a file explorer for a .gguf file
 --gguf-ctx N          Context size for llama-server (default 8192)
