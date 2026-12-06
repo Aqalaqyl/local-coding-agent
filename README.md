@@ -1,1 +1,116 @@
-# local-coding-agent
+# local-coder
+
+A coding agent you run on Linux. You choose the model and the project directory. The agent lists files, reads files, and creates files, then repeats that until the task is done.
+
+It uses the Python standard library and talks to any server that implements the OpenAI chat completions API with tool calls. That includes OpenAI, Groq, OpenRouter, Ollama, and a server you run yourself.
+
+## Run it
+
+Python 3.11 or newer:
+
+```bash
+./local-coder
+```
+
+The same program is `python3 -m local_coder`.
+
+With no extra arguments in a terminal, it asks you to:
+
+1. Choose a model preset, or type a model id and a base URL.
+2. Enter an API key when the endpoint is not on your machine. The key is not saved.
+3. Choose the project directory. Confirm to create it when it is missing.
+4. Describe the task.
+
+The last model, endpoint, and project are remembered in `~/.config/local-coder/config.json` and offered as the defaults next time. The API key is not written there.
+
+List the built-in models:
+
+```bash
+./local-coder --list-presets
+```
+
+Run against a local Ollama server:
+
+```bash
+./local-coder \
+  --preset ollama-qwen2.5-coder \
+  --project ~/src/demo \
+  --create-project \
+  "Create hello.py that prints hello"
+```
+
+Run against OpenAI:
+
+```bash
+export CODER_API_KEY="sk-..."
+./local-coder \
+  --preset openai-gpt-4.1-mini \
+  --project ~/src/demo \
+  --create-project \
+  "Create a Python package that adds two numbers and a test file"
+```
+
+`OPENAI_API_KEY` is read only when the base URL host is `api.openai.com`. For Groq, OpenRouter, or another host, set `CODER_API_KEY`.
+
+A custom endpoint:
+
+```bash
+export CODER_API_KEY="..."
+./local-coder \
+  --model my-model \
+  --base-url https://example.com/v1 \
+  --project ~/src/demo \
+  "Create src/app.py with a main function"
+```
+
+`--no-api-key` is for a local server that does not check a key, including one that is not on localhost.
+
+## What the agent can do
+
+Each step sends the conversation to the model. The model can call:
+
+| Tool | Effect |
+| --- | --- |
+| `list_files` | List files and directories under the project. |
+| `read_file` | Read a text file. |
+| `create_file` | Create a new text file and any missing parent directories. |
+| `finish` | Stop the loop and return a short summary. |
+
+If the model replies with text and does not call a tool, the agent asks it once to keep going. The loop then stops when the model calls `finish`, when it answers with text after that reminder, or when it reaches `--max-steps` (default 20, maximum 100).
+
+Progress is printed on stderr. The final summary is printed on stdout.
+
+```bash
+./local-coder --quiet --project ~/src/demo "Create notes.md" > summary.txt
+```
+
+`--verbose` also prints the contents of files the model creates.
+
+## Project boundary
+
+Every path is resolved from the project root. A `..` path, an absolute path outside the project, or a symlink that leaves the project is rejected. `create_file` does not replace a file that already exists. The agent does not delete files and does not run shell commands.
+
+These paths are refused so their contents are not sent to the model endpoint: `.env` files (`.env.example`, `.env.sample`, and `.env.template` are allowed), private key names, `.pem` and `.key` files, and the directories `.ssh`, `.gnupg`, `.aws`, and `.kube`.
+
+The project directory cannot be `/` or a system directory such as `/etc`, `/usr/bin`, or `/proc`.
+
+## Useful flags
+
+```text
+--preset NAME         Built-in model and endpoint
+--model ID            Model id
+--base-url URL        OpenAI-compatible /v1 URL
+--project DIR         Project directory
+--create-project      Create the project directory
+--task-file FILE      Read the task from a file
+--max-steps N         Model calls before stopping
+--timeout SECONDS     Wait time for each response
+--no-api-key          Do not send Authorization
+--quiet               Summary only
+--verbose             Show created file contents
+--list-presets        Show models and exit
+```
+
+Environment variables: `CODER_MODEL`, `CODER_BASE_URL`, `CODER_PROJECT`, `CODER_API_KEY`. `LOCAL_CODER_CONFIG` overrides the path of the saved settings file.
+
+The endpoint must accept `tools` on `POST /v1/chat/completions` when `--base-url` ends in `/v1`.
