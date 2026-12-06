@@ -1,0 +1,366 @@
+"""Command line interface for the local coding agent."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from local_coder import __version__
+from local_coder.client import (
+    ChatClient,
+    ModelError,
+    host_is_loopback,
+    resolve_api_key,
+    validate_base_url,
+)
+from local_coder.loop import AgentResult, run_agent
+from local_coder.presets import PRESETS, format_preset_list, preset_by_id
+from local_coder.sandbox import ProjectSandbox, ToolError, prepare_project
+
+MAX_STEPS_LIMIT = 100
+
+
+class ConfigError(Exception):
+    """The command line or the prompts did not produce a runnable configuration."""
+
+
+@dataclass
+class RunConfig:
+    model: str
+    base_url: str
+    api_key: str | None
+    project: Path
+    task: str
+    max_steps: int
+    timeout: float
+    preset: str | None
+    quiet: bool
+    verbose: bool
+
+
+class StdioPrompter:
+    def text(self, prompt: str) -> str:
+        return input(prompt)
+
+    def secret(self, prompt: str) -> str:
+        return getpass.getpass(prompt)
+
+
+def config_path(environ: dict[str, str] | None = None) -> Path:
+    env = environ if environ is not None else os.environ
+    override = env.get("LOCAL_CODER_CONFIG", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".config" / "local-coder" / "config.json"
+
+
+def load_saved(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_saved(path: Path, config: RunConfig) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model": config.model,
+        "base_url": config.base_url,
+        "project": str(config.project),
+        "preset": config.preset,
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="local-coder",
+        description=(
+            "Run a local coding agent. Pick a model and a project directory. "
+            "The agent lists files, reads files, and creates files until the task is done."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  local-coder\n"
+            "  local-coder --list-presets\n"
+            "  local-coder --preset ollama-qwen2.5-coder --project ~/src/demo "
+            '--create-project "Create hello.py that prints hello"\n'
+            "\n"
+            "Set CODER_API_KEY for hosted models. OPENAI_API_KEY is used only for api.openai.com.\n"
+            "The base URL is an OpenAI-compatible /v1 root, and the model must support tool calls."
+        ),
+    )
+    parser.add_argument("task", nargs="*", help="Task for the agent. You are prompted when this is omitted.")
+    parser.add_argument("--preset", help="Model preset id. See --list-presets.")
+    parser.add_argument("--model", help="Model id sent to the endpoint.")
+    parser.add_argument("--base-url", help="OpenAI-compatible base URL, for example https://api.openai.com/v1.")
+    parser.add_argument("--project", help="Project directory the agent works in.")
+    parser.add_argument(
+        "--create-project",
+        action="store_true",
+        help="Create the project directory when it does not exist.",
+    )
+    parser.add_argument("--task-file", help="Read the task from this file.")
+    parser.add_argument("--max-steps", type=int, default=20, help="Maximum model calls (1-100, default 20).")
+    parser.add_argument("--timeout", type=float, default=180, help="Seconds to wait for each model response.")
+    parser.add_argument(
+        "--no-api-key",
+        action="store_true",
+        help="Do not send an API key. Use this for a local server that does not check one.",
+    )
+    parser.add_argument("--list-presets", action="store_true", help="Print the model presets and exit.")
+    parser.add_argument("--quiet", action="store_true", help="Print only the final summary.")
+    parser.add_argument("--verbose", action="store_true", help="Print file contents the model asks to write.")
+    parser.add_argument("--version", action="version", version=f"local-coder {__version__}")
+    return parser
+
+
+def resolve_config(args: argparse.Namespace, *, environ: dict[str, str], isatty: bool, prompter) -> RunConfig:
+    if args.max_steps < 1 or args.max_steps > MAX_STEPS_LIMIT:
+        raise ConfigError(f"--max-steps must be from 1 to {MAX_STEPS_LIMIT}")
+    if args.timeout <= 0:
+        raise ConfigError("--timeout must be greater than 0")
+    saved = load_saved(config_path(environ))
+    preset_id = args.preset or None
+    preset = preset_by_id(preset_id) if preset_id else None
+    if preset_id and preset is None:
+        known = ", ".join(item.id for item in PRESETS)
+        raise ConfigError(f"unknown preset {preset_id}. Presets: {known}")
+
+    model = _first(args.model, preset.model if preset else None, environ.get("CODER_MODEL"))
+    base_url = _first(args.base_url, preset.base_url if preset else None, environ.get("CODER_BASE_URL"))
+
+    if preset is not None:
+        if not model and isatty:
+            model = _ask(prompter, "Model id", _saved_str(saved, "model"))
+        if not base_url and isatty:
+            base_url = _ask(prompter, "Base URL", _saved_str(saved, "base_url") or "https://api.openai.com/v1")
+    elif (not model or not base_url) and isatty:
+        chosen_id, model, base_url = _prompt_model(
+            prompter,
+            model,
+            base_url,
+            _saved_str(saved, "preset"),
+            _saved_str(saved, "model"),
+            _saved_str(saved, "base_url"),
+        )
+        preset_id = chosen_id
+
+    if not model or not str(model).strip():
+        raise ConfigError("a model is required. Pass --model or --preset, or run in a terminal to choose one.")
+    if not base_url or not str(base_url).strip():
+        raise ConfigError("a base URL is required. Pass --base-url or --preset.")
+    try:
+        base_url = validate_base_url(str(base_url))
+    except ModelError as exc:
+        raise ConfigError(str(exc)) from exc
+    model = str(model).strip()
+
+    if args.no_api_key:
+        api_key = None
+    else:
+        api_key = resolve_api_key(base_url, environ)
+        if api_key is None and not host_is_loopback(base_url):
+            if not isatty:
+                raise ConfigError(
+                    "an API key is required. Set CODER_API_KEY. "
+                    "OPENAI_API_KEY is used only for api.openai.com."
+                )
+            api_key = prompter.secret("API key: ").strip()
+            if not api_key:
+                raise ConfigError("an API key is required")
+
+    project_text = _first(args.project, environ.get("CODER_PROJECT"))
+    if not project_text:
+        if not isatty:
+            raise ConfigError("a project directory is required. Pass --project.")
+        project_text = _ask(prompter, "Project directory", _saved_str(saved, "project") or str(Path.cwd()))
+    create = bool(args.create_project)
+    project_path = Path(str(project_text)).expanduser()
+    if not project_path.is_absolute():
+        project_path = Path.cwd() / project_path
+    if not project_path.exists() and not create:
+        if not isatty:
+            raise ConfigError(f"{project_path} does not exist. Pass --create-project to create it.")
+        answer = prompter.text(f"Create {project_path}? [Y/n]: ").strip().lower()
+        create = answer in ("", "y", "yes")
+        if not create:
+            raise ConfigError("a project directory is required")
+    try:
+        project = prepare_project(project_path, create=create or project_path.exists())
+    except ToolError as exc:
+        raise ConfigError(str(exc)) from exc
+
+    task = _task_from(args, isatty, prompter)
+    return RunConfig(
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        project=project,
+        task=task,
+        max_steps=args.max_steps,
+        timeout=args.timeout,
+        preset=preset_id,
+        quiet=bool(args.quiet),
+        verbose=bool(args.verbose),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.list_presets:
+        print(format_preset_list())
+        return 0
+    isatty = sys.stdin.isatty()
+    try:
+        config = resolve_config(args, environ=dict(os.environ), isatty=isatty, prompter=StdioPrompter())
+    except ConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    try:
+        save_saved(config_path(), config)
+    except OSError as exc:
+        print(f"could not save settings: {exc}", file=sys.stderr)
+    if not config.quiet:
+        print(
+            f"Model: {config.model}\nEndpoint: {config.base_url}\nProject: {config.project}",
+            file=sys.stderr,
+        )
+    client = ChatClient(
+        model=config.model,
+        base_url=config.base_url,
+        api_key=config.api_key,
+        timeout=config.timeout,
+    )
+    try:
+        result = run_agent(
+            client=client,
+            sandbox=ProjectSandbox(config.project),
+            task=config.task,
+            max_steps=config.max_steps,
+            on_event=lambda event: _print_event(event, quiet=config.quiet, verbose=config.verbose),
+        )
+    except ModelError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr)
+        return 130
+    _print_result(result, quiet=config.quiet)
+    return 0 if result.completed else 1
+
+
+def _task_from(args: argparse.Namespace, isatty: bool, prompter) -> str:
+    words = [part for part in args.task if part.strip()]
+    inline = " ".join(words).strip()
+    from_file = ""
+    if args.task_file:
+        path = Path(args.task_file).expanduser()
+        try:
+            from_file = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ConfigError(f"could not read {path}: {exc}") from exc
+    if inline and from_file:
+        raise ConfigError("pass the task as arguments or with --task-file, not both")
+    task = inline or from_file
+    if task:
+        return task
+    if not isatty:
+        raise ConfigError("a task is required. Pass it as an argument or with --task-file.")
+    task = prompter.text("Task: ").strip()
+    if not task:
+        raise ConfigError("a task is required")
+    return task
+
+
+def _prompt_model(prompter, model, base_url, default_preset, default_model, default_url):
+    print(format_preset_list(), file=sys.stderr)
+    default_choice = ""
+    if default_preset:
+        for index, preset in enumerate(PRESETS, start=1):
+            if preset.id == default_preset:
+                default_choice = str(index)
+                break
+    choice = _ask(prompter, "Choose a model", default_choice)
+    preset = _preset_from_choice(choice) if choice else None
+    chosen_id = preset.id if preset else None
+    if preset:
+        model = model or preset.model
+        base_url = base_url or preset.base_url
+    if not model:
+        model = _ask(prompter, "Model id", default_model)
+    if not base_url:
+        base_url = _ask(prompter, "Base URL", default_url or "https://api.openai.com/v1")
+    return chosen_id, model, base_url
+
+
+def _preset_from_choice(choice: str):
+    if choice.isdigit():
+        index = int(choice)
+        if 1 <= index <= len(PRESETS):
+            return PRESETS[index - 1]
+        raise ConfigError(f"choose a preset from 1 to {len(PRESETS)}")
+    preset = preset_by_id(choice)
+    if preset is None:
+        raise ConfigError(f"unknown preset {choice}")
+    return preset
+
+
+def _ask(prompter, label: str, default: str | None) -> str | None:
+    hint = f" [{default}]" if default else ""
+    entered = prompter.text(f"{label}{hint}: ").strip()
+    if entered:
+        return entered
+    return default
+
+
+def _saved_str(saved: dict, key: str) -> str | None:
+    value = saved.get(key)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _first(*values):
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _print_event(event: dict, *, quiet: bool, verbose: bool) -> None:
+    if quiet:
+        return
+    kind = event.get("kind")
+    step = event.get("step")
+    if kind == "request":
+        print(f"[{step}] contacting {event.get('detail')}", file=sys.stderr)
+    elif kind == "tool_call":
+        print(f"[{step}] {event.get('name')} {event.get('detail') or ''}".rstrip(), file=sys.stderr)
+        if verbose and event.get("name") == "create_file" and event.get("content"):
+            print(event["content"], file=sys.stderr)
+    elif kind == "tool_result":
+        print(f"[{step}] {event.get('detail')}", file=sys.stderr)
+    elif kind == "message" and event.get("detail"):
+        print(event["detail"], file=sys.stderr)
+    elif kind == "nudge":
+        print(f"[{step}] asking the model to continue", file=sys.stderr)
+
+
+def _print_result(result: AgentResult, *, quiet: bool) -> None:
+    if result.summary:
+        print(result.summary)
+    if quiet:
+        return
+    if result.created_files:
+        print("Created: " + ", ".join(result.created_files), file=sys.stderr)
+    state = "finished" if result.completed else "stopped"
+    print(f"{state} in {result.steps} steps ({result.stop_reason})", file=sys.stderr)
