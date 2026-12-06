@@ -65,6 +65,30 @@ export CODER_API_KEY="..."
 
 `--no-api-key` is for a local server that does not check a key, including one that is not on localhost.
 
+## GGUF models
+
+A `.gguf` file runs locally through [llama.cpp](https://github.com/ggml-org/llama.cpp). Install it and put `llama-server` on `PATH`, or set `LLAMA_SERVER` to the binary.
+
+Open a file explorer and choose the model:
+
+```bash
+./local-coder --gguf-picker --project ~/src/demo --create-project \
+  "Create hello.py that prints hello"
+```
+
+The same chooser opens when you pick **Local GGUF file** from the model menu. On Linux it uses `zenity`, then `kdialog`, then a Tk file dialog. The dialog shows `*.gguf` files. Cancelling the dialog stops the run. When no graphical display is available, the program asks for a path instead.
+
+You can also pass the file directly:
+
+```bash
+./local-coder \
+  --gguf ~/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf \
+  --project ~/src/demo \
+  "Create hello.py that prints hello"
+```
+
+`local-coder` checks the GGUF magic bytes, starts `llama-server` on `127.0.0.1` with `--jinja` so tool calls work, and stops that server when the task ends. The context size is `--gguf-ctx` (default 8192). The model has to fit in memory, and its chat template has to support tools. Qwen 2.5 Coder and Llama 3.1 GGUF builds are good fits.
+
 ## What the agent can do
 
 Each step sends the conversation to the model. The model can call:
@@ -109,8 +133,12 @@ The project directory cannot be `/` or a system directory such as `/etc`, `/usr/
 --quiet               Summary only
 --verbose             Show created file contents
 --list-presets        Show models and exit
+--gguf PATH           Run this .gguf file with llama-server
+--gguf-picker         Open a file explorer for a .gguf file
+--gguf-ctx N          Context size for llama-server (default 8192)
+--gguf-ready-timeout  Seconds to wait while the GGUF file loads
 ```
 
-Environment variables: `CODER_MODEL`, `CODER_BASE_URL`, `CODER_PROJECT`, `CODER_API_KEY`. `LOCAL_CODER_CONFIG` overrides the path of the saved settings file.
+Environment variables: `CODER_MODEL`, `CODER_BASE_URL`, `CODER_PROJECT`, `CODER_API_KEY`, `CODER_GGUF`, `LLAMA_SERVER`. `LOCAL_CODER_CONFIG` overrides the path of the saved settings file.
 
 The endpoint must accept `tools` on `POST /v1/chat/completions` when `--base-url` ends in `/v1`.

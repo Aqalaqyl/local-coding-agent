@@ -12,6 +12,7 @@ class ModelPreset:
     model: str | None
     base_url: str | None
     detail: str
+    local_gguf: bool = False
 
 
 PRESETS: tuple[ModelPreset, ...] = (
@@ -51,6 +52,14 @@ PRESETS: tuple[ModelPreset, ...] = (
         detail="Local Ollama model. Start it with: ollama serve",
     ),
     ModelPreset(
+        id="gguf",
+        label="Local GGUF file",
+        model=None,
+        base_url=None,
+        detail="Open a file explorer and run a .gguf model with llama-server.",
+        local_gguf=True,
+    ),
+    ModelPreset(
         id="groq-llama-3.3-70b",
         label="Groq llama-3.3-70b",
         model="llama-3.3-70b-versatile",
@@ -84,8 +93,12 @@ def preset_by_id(preset_id: str) -> ModelPreset | None:
 def format_preset_list() -> str:
     lines = []
     for index, preset in enumerate(PRESETS, start=1):
-        model = preset.model or "you type the model id"
-        url = preset.base_url or "you type the base URL"
+        if preset.local_gguf:
+            model = "choose a .gguf file in the file explorer"
+            url = "local llama-server"
+        else:
+            model = preset.model or "you type the model id"
+            url = preset.base_url or "you type the base URL"
         lines.append(f"{index:2}) {preset.id}")
         lines.append(f"    {preset.label}: {model}")
         lines.append(f"    {url}")

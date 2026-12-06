@@ -18,7 +18,9 @@ from local_coder.client import (
     resolve_api_key,
     validate_base_url,
 )
+from local_coder.gguf import find_llama_server, start_gguf_server, validate_gguf
 from local_coder.loop import AgentResult, run_agent
+from local_coder.picker import PickerError, pick_gguf_file
 from local_coder.presets import PRESETS, format_preset_list, preset_by_id
 from local_coder.sandbox import ProjectSandbox, ToolError, prepare_project
 
@@ -41,6 +43,9 @@ class RunConfig:
     preset: str | None
     quiet: bool
     verbose: bool
+    gguf_path: Path | None = None
+    gguf_ctx: int = 8192
+    gguf_ready_timeout: float = 300.0
 
 
 class StdioPrompter:
@@ -70,10 +75,11 @@ def load_saved(path: Path) -> dict:
 def save_saved(path: Path, config: RunConfig) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "model": config.model,
-        "base_url": config.base_url,
+        "model": None if config.gguf_path else config.model,
+        "base_url": None if config.gguf_path else config.base_url,
         "project": str(config.project),
         "preset": config.preset,
+        "gguf": str(config.gguf_path) if config.gguf_path else None,
     }
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -92,15 +98,38 @@ def build_parser() -> argparse.ArgumentParser:
             "  local-coder --list-presets\n"
             "  local-coder --preset ollama-qwen2.5-coder --project ~/src/demo "
             '--create-project "Create hello.py that prints hello"\n'
+            "  local-coder --gguf ~/models/qwen2.5-coder.gguf --project ~/src/demo "
+            '"Create hello.py that prints hello"\n'
+            "  local-coder --gguf-picker --project ~/src/demo "
+            '"Create hello.py that prints hello"\n'
             "\n"
             "Set CODER_API_KEY for hosted models. OPENAI_API_KEY is used only for api.openai.com.\n"
-            "The base URL is an OpenAI-compatible /v1 root, and the model must support tool calls."
+            "The base URL is an OpenAI-compatible /v1 root, and the model must support tool calls.\n"
+            "A GGUF file is served with llama-server. Install llama.cpp and put llama-server on PATH."
         ),
     )
     parser.add_argument("task", nargs="*", help="Task for the agent. You are prompted when this is omitted.")
     parser.add_argument("--preset", help="Model preset id. See --list-presets.")
     parser.add_argument("--model", help="Model id sent to the endpoint.")
     parser.add_argument("--base-url", help="OpenAI-compatible base URL, for example https://api.openai.com/v1.")
+    parser.add_argument("--gguf", help="Path to a local .gguf model. llama-server runs it for this session.")
+    parser.add_argument(
+        "--gguf-picker",
+        action="store_true",
+        help="Open a file explorer and choose a .gguf model.",
+    )
+    parser.add_argument(
+        "--gguf-ctx",
+        type=int,
+        default=8192,
+        help="Context size passed to llama-server (default 8192).",
+    )
+    parser.add_argument(
+        "--gguf-ready-timeout",
+        type=float,
+        default=300,
+        help="Seconds to wait while llama-server loads the GGUF file.",
+    )
     parser.add_argument("--project", help="Project directory the agent works in.")
     parser.add_argument(
         "--create-project",
@@ -122,11 +151,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def resolve_config(args: argparse.Namespace, *, environ: dict[str, str], isatty: bool, prompter) -> RunConfig:
+def resolve_config(
+    args: argparse.Namespace,
+    *,
+    environ: dict[str, str],
+    isatty: bool,
+    prompter,
+    file_picker=None,
+) -> RunConfig:
     if args.max_steps < 1 or args.max_steps > MAX_STEPS_LIMIT:
         raise ConfigError(f"--max-steps must be from 1 to {MAX_STEPS_LIMIT}")
     if args.timeout <= 0:
         raise ConfigError("--timeout must be greater than 0")
+    if args.gguf_ctx < 256 or args.gguf_ctx > 1_048_576:
+        raise ConfigError("--gguf-ctx must be from 256 to 1048576")
+    if args.gguf_ready_timeout <= 0:
+        raise ConfigError("--gguf-ready-timeout must be greater than 0")
     saved = load_saved(config_path(environ))
     preset_id = args.preset or None
     preset = preset_by_id(preset_id) if preset_id else None
@@ -134,48 +174,70 @@ def resolve_config(args: argparse.Namespace, *, environ: dict[str, str], isatty:
         known = ", ".join(item.id for item in PRESETS)
         raise ConfigError(f"unknown preset {preset_id}. Presets: {known}")
 
-    model = _first(args.model, preset.model if preset else None, environ.get("CODER_MODEL"))
-    base_url = _first(args.base_url, preset.base_url if preset else None, environ.get("CODER_BASE_URL"))
+    explicit_gguf = _first(args.gguf, environ.get("CODER_GGUF"))
+    if args.gguf_picker or explicit_gguf or (preset and preset.local_gguf):
+        if args.model or args.base_url:
+            raise ConfigError("a GGUF file replaces --model and --base-url")
+        preset = preset_by_id("gguf")
+        preset_id = "gguf"
+    else:
+        model = _first(args.model, preset.model if preset else None, environ.get("CODER_MODEL"))
+        base_url = _first(args.base_url, preset.base_url if preset else None, environ.get("CODER_BASE_URL"))
+        if preset is not None:
+            if not model and isatty:
+                model = _ask(prompter, "Model id", _saved_str(saved, "model"))
+            if not base_url and isatty:
+                base_url = _ask(prompter, "Base URL", _saved_str(saved, "base_url") or "https://api.openai.com/v1")
+        elif (not model or not base_url) and isatty:
+            chosen_id, model, base_url = _prompt_model(
+                prompter,
+                model,
+                base_url,
+                _saved_str(saved, "preset"),
+                _saved_str(saved, "model"),
+                _saved_str(saved, "base_url"),
+            )
+            preset_id = chosen_id
+            preset = preset_by_id(chosen_id) if chosen_id else None
+            if preset and preset.local_gguf:
+                explicit_gguf = None
 
-    if preset is not None:
-        if not model and isatty:
-            model = _ask(prompter, "Model id", _saved_str(saved, "model"))
-        if not base_url and isatty:
-            base_url = _ask(prompter, "Base URL", _saved_str(saved, "base_url") or "https://api.openai.com/v1")
-    elif (not model or not base_url) and isatty:
-        chosen_id, model, base_url = _prompt_model(
-            prompter,
-            model,
-            base_url,
-            _saved_str(saved, "preset"),
-            _saved_str(saved, "model"),
-            _saved_str(saved, "base_url"),
+    gguf_path: Path | None = None
+    if preset and preset.local_gguf:
+        gguf_path = _select_gguf(
+            explicit=explicit_gguf,
+            force_picker=bool(args.gguf_picker),
+            saved_gguf=_saved_str(saved, "gguf"),
+            isatty=isatty,
+            prompter=prompter,
+            file_picker=file_picker or pick_gguf_file,
         )
-        preset_id = chosen_id
-
-    if not model or not str(model).strip():
-        raise ConfigError("a model is required. Pass --model or --preset, or run in a terminal to choose one.")
-    if not base_url or not str(base_url).strip():
-        raise ConfigError("a base URL is required. Pass --base-url or --preset.")
-    try:
-        base_url = validate_base_url(str(base_url))
-    except ModelError as exc:
-        raise ConfigError(str(exc)) from exc
-    model = str(model).strip()
-
-    if args.no_api_key:
+        model = gguf_path.stem
+        base_url = ""
         api_key = None
     else:
-        api_key = resolve_api_key(base_url, environ)
-        if api_key is None and not host_is_loopback(base_url):
-            if not isatty:
-                raise ConfigError(
-                    "an API key is required. Set CODER_API_KEY. "
-                    "OPENAI_API_KEY is used only for api.openai.com."
-                )
-            api_key = prompter.secret("API key: ").strip()
-            if not api_key:
-                raise ConfigError("an API key is required")
+        if not model or not str(model).strip():
+            raise ConfigError("a model is required. Pass --model or --preset, or run in a terminal to choose one.")
+        if not base_url or not str(base_url).strip():
+            raise ConfigError("a base URL is required. Pass --base-url or --preset.")
+        try:
+            base_url = validate_base_url(str(base_url))
+        except ModelError as exc:
+            raise ConfigError(str(exc)) from exc
+        model = str(model).strip()
+        if args.no_api_key:
+            api_key = None
+        else:
+            api_key = resolve_api_key(base_url, environ)
+            if api_key is None and not host_is_loopback(base_url):
+                if not isatty:
+                    raise ConfigError(
+                        "an API key is required. Set CODER_API_KEY. "
+                        "OPENAI_API_KEY is used only for api.openai.com."
+                    )
+                api_key = prompter.secret("API key: ").strip()
+                if not api_key:
+                    raise ConfigError("an API key is required")
 
     project_text = _first(args.project, environ.get("CODER_PROJECT"))
     if not project_text:
@@ -210,6 +272,9 @@ def resolve_config(args: argparse.Namespace, *, environ: dict[str, str], isatty:
         preset=preset_id,
         quiet=bool(args.quiet),
         verbose=bool(args.verbose),
+        gguf_path=gguf_path,
+        gguf_ctx=args.gguf_ctx,
+        gguf_ready_timeout=args.gguf_ready_timeout,
     )
 
 
@@ -229,18 +294,20 @@ def main(argv: list[str] | None = None) -> int:
         save_saved(config_path(), config)
     except OSError as exc:
         print(f"could not save settings: {exc}", file=sys.stderr)
-    if not config.quiet:
-        print(
-            f"Model: {config.model}\nEndpoint: {config.base_url}\nProject: {config.project}",
-            file=sys.stderr,
-        )
-    client = ChatClient(
-        model=config.model,
-        base_url=config.base_url,
-        api_key=config.api_key,
-        timeout=config.timeout,
-    )
+    server = None
     try:
+        model_name, base_url, api_key, server = _open_model(config)
+        if not config.quiet:
+            print(
+                f"Model: {model_name}\nEndpoint: {base_url}\nProject: {config.project}",
+                file=sys.stderr,
+            )
+        client = ChatClient(
+            model=model_name,
+            base_url=base_url,
+            api_key=api_key,
+            timeout=config.timeout,
+        )
         result = run_agent(
             client=client,
             sandbox=ProjectSandbox(config.project),
@@ -254,8 +321,69 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\nStopped.", file=sys.stderr)
         return 130
+    finally:
+        if server is not None:
+            server.close()
     _print_result(result, quiet=config.quiet)
     return 0 if result.completed else 1
+
+
+def _open_model(config: RunConfig):
+    if config.gguf_path is None:
+        return config.model, config.base_url, config.api_key, None
+    if not config.quiet:
+        print(f"GGUF: {config.gguf_path}", file=sys.stderr)
+        print("Starting llama-server...", file=sys.stderr)
+    server = start_gguf_server(
+        config.gguf_path,
+        ctx_size=config.gguf_ctx,
+        ready_timeout=config.gguf_ready_timeout,
+        binary=find_llama_server(),
+    )
+    return server.model, server.base_url, None, server
+
+
+def _select_gguf(*, explicit, force_picker, saved_gguf, isatty, prompter, file_picker) -> Path:
+    start = _picker_start(explicit, saved_gguf)
+    chosen = explicit
+    if force_picker or not explicit:
+        try:
+            picked = file_picker(initial_dir=start)
+        except PickerError as exc:
+            picked = exc
+        if picked is None:
+            raise ConfigError("no GGUF file was selected")
+        if isinstance(picked, PickerError):
+            if not isatty:
+                raise ConfigError(f"{picked} Pass --gguf PATH.")
+            hint = f" [{explicit}]" if explicit else ""
+            typed = prompter.text(f"GGUF file{hint}: ").strip()
+            chosen = typed or explicit
+            if not chosen:
+                raise ConfigError("a GGUF file is required. Pass --gguf PATH.")
+        else:
+            chosen = str(picked)
+    if not chosen:
+        raise ConfigError("a GGUF file is required. Pass --gguf PATH.")
+    try:
+        return validate_gguf(Path(chosen))
+    except ModelError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def _picker_start(explicit: str | None, saved_gguf: str | None) -> Path:
+    for text in (explicit, saved_gguf):
+        if not text:
+            continue
+        candidate = Path(text).expanduser()
+        if candidate.is_dir():
+            return candidate
+        if candidate.parent.is_dir():
+            return candidate.parent
+    home_models = Path.home() / "models"
+    if home_models.is_dir():
+        return home_models
+    return Path.home()
 
 
 def _task_from(args: argparse.Namespace, isatty: bool, prompter) -> str:
@@ -292,6 +420,8 @@ def _prompt_model(prompter, model, base_url, default_preset, default_model, defa
     choice = _ask(prompter, "Choose a model", default_choice)
     preset = _preset_from_choice(choice) if choice else None
     chosen_id = preset.id if preset else None
+    if preset and preset.local_gguf:
+        return chosen_id, None, None
     if preset:
         model = model or preset.model
         base_url = base_url or preset.base_url

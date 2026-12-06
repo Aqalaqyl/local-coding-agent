@@ -8,7 +8,8 @@ from io import StringIO
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 
-from local_coder.cli import build_parser, main, resolve_config
+from local_coder.cli import ConfigError, build_parser, main, resolve_config
+from local_coder.presets import PRESETS
 
 
 class ScriptedPrompter:
@@ -96,6 +97,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("ollama-qwen2.5-coder", stdout.getvalue())
         self.assertIn("openai-gpt-4.1-mini", stdout.getvalue())
+        self.assertIn("gguf", stdout.getvalue())
+        self.assertIn("file explorer", stdout.getvalue())
 
     def test_missing_task_exits_with_usage(self):
         project = self.home / "proj"
@@ -193,6 +196,87 @@ class CliTests(unittest.TestCase):
         self.assertEqual(saved["model"], "fake-model")
         self.assertNotIn("api_key", saved)
         self.assertGreaterEqual(len(server.requests), 2)
+
+    def test_gguf_menu_opens_the_file_picker(self):
+        project = self.home / "proj"
+        project.mkdir()
+        gguf = self.home / "models" / "qwen.gguf"
+        gguf.parent.mkdir()
+        gguf.write_bytes(b"GGUF-model")
+        seen = {}
+
+        def picker(initial_dir):
+            seen["initial"] = initial_dir
+            return gguf
+
+        self.config_file.write_text(json.dumps({"gguf": str(gguf)}), encoding="utf-8")
+        index = next(number for number, preset in enumerate(PRESETS, start=1) if preset.id == "gguf")
+        prompter = ScriptedPrompter([str(index)])
+        args = build_parser().parse_args(["--project", str(project), "Create hello.py"])
+        stderr = StringIO()
+        with redirect_stderr(stderr):
+            config = resolve_config(
+                args,
+                environ={"LOCAL_CODER_CONFIG": str(self.config_file)},
+                isatty=True,
+                prompter=prompter,
+                file_picker=picker,
+            )
+        self.assertEqual(config.gguf_path, gguf.resolve())
+        self.assertEqual(config.preset, "gguf")
+        self.assertIsNone(config.api_key)
+        self.assertEqual(config.base_url, "")
+        self.assertEqual(seen["initial"], gguf.parent)
+        self.assertEqual(prompter.answers, [])
+
+    def test_gguf_path_skips_the_picker(self):
+        project = self.home / "proj"
+        project.mkdir()
+        gguf = self.home / "model.gguf"
+        gguf.write_bytes(b"GGUFdata")
+
+        def picker(initial_dir):
+            raise AssertionError("the file explorer should stay closed when --gguf is set")
+
+        args = build_parser().parse_args(
+            ["--gguf", str(gguf), "--project", str(project), "Create hello.py"]
+        )
+        config = resolve_config(
+            args,
+            environ={"LOCAL_CODER_CONFIG": str(self.config_file)},
+            isatty=False,
+            prompter=ScriptedPrompter([]),
+            file_picker=picker,
+        )
+        self.assertEqual(config.gguf_path, gguf.resolve())
+        self.assertEqual(config.model, "model")
+
+    def test_cancelled_picker_stops(self):
+        project = self.home / "proj"
+        project.mkdir()
+        args = build_parser().parse_args(["--preset", "gguf", "--project", str(project), "Create hello.py"])
+        with self.assertRaises(ConfigError) as caught:
+            resolve_config(
+                args,
+                environ={"LOCAL_CODER_CONFIG": str(self.config_file)},
+                isatty=True,
+                prompter=ScriptedPrompter([]),
+                file_picker=lambda initial_dir: None,
+            )
+        self.assertIn("no GGUF file was selected", str(caught.exception))
+
+    def test_non_gguf_file_is_rejected(self):
+        project = self.home / "proj"
+        project.mkdir()
+        fake = self.home / "notes.txt"
+        fake.write_text("hello", encoding="utf-8")
+        stderr = StringIO()
+        with redirect_stderr(stderr):
+            code = main(
+                ["--gguf", str(fake), "--project", str(project), "--no-api-key", "Create hello.py"]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("not a GGUF file", stderr.getvalue())
 
 
 if __name__ == "__main__":
