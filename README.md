@@ -19,7 +19,7 @@ In the setup window:
 1. Choose how to reach the model.
    - **Ollama folder.** Browse to the folder where Ollama is installed.
    - **GGUF model file.** Browse to a `.gguf` file. The program starts llama.cpp for that file.
-   - **API server.** Enter the IP of a computer that is already running Ollama or llama.cpp. Pick which one, and the port if it is not the usual one (11434 for Ollama, 8080 for llama.cpp). Click **Look up models**.
+   - **API server.** Enter the IP of a computer that is already running Ollama, llama.cpp, or Oogabooga text-generation-webui. Pick which one. The usual ports are 11434 for Ollama, 8080 for llama.cpp, and 5000 for Oogabooga. Oogabooga on this computer is `http://127.0.0.1:5000/v1`. Click **Look up models**.
 2. Pick a model from the list, or type its name.
 3. Browse to the project folder. The agent reads and creates files there.
 4. Enter the task and click Start.
@@ -55,6 +55,17 @@ Point at an Ollama or llama.cpp server that is already running on another comput
 ```
 
 `--api-kind llama` talks to a llama.cpp server. Its default port is 8080. `--api-port` sets a different port. The address can also be `192.168.1.20:11434` or `http://192.168.1.20:11434`.
+
+Oogabooga text-generation-webui uses its OpenAI API at `http://127.0.0.1:5000/v1`. `--api-kind oogabooga` uses that address when you do not pass `--api-host`:
+
+```bash
+./local-coder \
+  --api-kind oogabooga \
+  --model my-model \
+  --project ~/src/demo \
+  --create-project \
+  "Create hello.py that prints hello"
+```
 
 Run against a local Ollama server:
 

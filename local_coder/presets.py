@@ -80,6 +80,13 @@ PRESETS: tuple[ModelPreset, ...] = (
         base_url=None,
         detail="Type a model id and an OpenAI-compatible base URL.",
     ),
+    ModelPreset(
+        id="oogabooga",
+        label="Oogabooga textgen",
+        model=None,
+        base_url="http://127.0.0.1:5000/v1",
+        detail="text-generation-webui on this computer. Its OpenAI API is http://127.0.0.1:5000/v1.",
+    ),
 )
 
 

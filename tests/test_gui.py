@@ -184,6 +184,22 @@ class SetupWindowTests(unittest.TestCase):
         self.assertEqual(request.base_url, "http://10.0.0.4:8080/v1")
         self.assertEqual(request.server_kind, "llama")
 
+    def test_oogabooga_fills_the_local_textgen_address(self):
+        window = SetupWindow(self.window_root, on_start=lambda request: None, saved={}, names_from_server=lambda: None)
+        window.server_kind.set("oogabooga")
+        window._on_server_kind()
+        self.assertEqual(window.address_var.get(), "127.0.0.1")
+        self.assertEqual(window.port_var.get(), "5000")
+        self.assertEqual(window.source.get(), "server")
+        window.project_var.set(str(self.root_path))
+        window.model_var.set("my-model")
+        window.task.insert("1.0", "Create hello.py")
+        request = window.build_request()
+        self.assertEqual(request.base_url, "http://127.0.0.1:5000/v1")
+        self.assertEqual(request.server_kind, "oogabooga")
+        self.assertEqual(request.server_host, "127.0.0.1")
+        self.assertEqual(request.server_port, 5000)
+
     def test_start_requires_a_project_and_a_task(self):
         window = SetupWindow(self.window_root, on_start=lambda request: None, saved={}, names_from_server=lambda: None)
         with self.assertRaises(SetupError):

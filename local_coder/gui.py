@@ -13,9 +13,12 @@ from tkinter.scrolledtext import ScrolledText
 
 from local_coder.client import ChatClient, ModelError
 from local_coder.endpoint import (
+    DEFAULT_HOSTS,
     DEFAULT_PORTS,
+    KIND_LABELS,
     LLAMA,
     OLLAMA,
+    OOGABOOGA,
     embedded_port,
     list_server_models,
     locate_server,
@@ -99,7 +102,7 @@ class SetupWindow:
         model_value = saved.get("model") or ""
         if source == "gguf":
             model_value = ""
-        server_kind = saved.get("api_kind") if saved.get("api_kind") in {OLLAMA, LLAMA} else OLLAMA
+        server_kind = saved.get("api_kind") if saved.get("api_kind") in KIND_LABELS else OLLAMA
         saved_port = saved.get("api_port")
         port_value = str(saved_port) if isinstance(saved_port, int) else str(DEFAULT_PORTS[server_kind])
 
@@ -139,15 +142,17 @@ class SetupWindow:
 
         ttk.Label(frame, text="API").grid(row=5, column=0, sticky="w", pady=4)
         server_row = ttk.Frame(frame)
-        server_row.grid(row=5, column=1, columnspan=2, sticky="ew")
-        server_row.columnconfigure(1, weight=1)
+        server_row.grid(row=5, column=1, columnspan=2, sticky="w")
         self.server_kind = tk.StringVar(value=server_kind)
         ttk.Radiobutton(
             server_row, text="Ollama", value=OLLAMA, variable=self.server_kind, command=self._on_server_kind
-        ).grid(row=0, column=0, sticky="w")
+        ).pack(side="left")
         ttk.Radiobutton(
             server_row, text="llama.cpp", value=LLAMA, variable=self.server_kind, command=self._on_server_kind
-        ).grid(row=0, column=1, sticky="w", padx=(12, 0))
+        ).pack(side="left", padx=(12, 0))
+        ttk.Radiobutton(
+            server_row, text="Oogabooga", value=OOGABOOGA, variable=self.server_kind, command=self._on_server_kind
+        ).pack(side="left", padx=(12, 0))
         ttk.Label(frame, text="Server IP").grid(row=6, column=0, sticky="w", pady=4)
         address_row = ttk.Frame(frame)
         address_row.grid(row=6, column=1, columnspan=2, sticky="ew", pady=(4, 0))
@@ -159,7 +164,7 @@ class SetupWindow:
         ttk.Entry(address_row, textvariable=self.port_var, width=8).grid(row=0, column=2)
         ttk.Button(address_row, text="Look up models", command=self._lookup_server).grid(row=0, column=3, padx=(8, 0))
         self.server_note = tk.StringVar(
-            value="IP of the computer running the model. Ollama uses port 11434. llama.cpp uses port 8080."
+            value="IP of the computer running the model. Ollama uses port 11434, llama.cpp uses 8080, and Oogabooga textgen uses http://127.0.0.1:5000/v1."
         )
         ttk.Label(frame, textvariable=self.server_note, wraplength=660, justify="left").grid(
             row=7, column=0, columnspan=3, sticky="w", pady=(2, 8)
@@ -287,10 +292,12 @@ class SetupWindow:
 
     def _on_server_kind(self) -> None:
         chosen = self.server_kind.get()
-        previous = str(DEFAULT_PORTS[LLAMA if chosen == OLLAMA else OLLAMA])
         current = self.port_var.get().strip()
-        if not current or current == previous:
+        defaults = {str(port) for port in DEFAULT_PORTS.values()}
+        if not current or current in defaults:
             self.port_var.set(str(DEFAULT_PORTS[chosen]))
+        if chosen == OOGABOOGA and not self.address_var.get().strip():
+            self.address_var.set(DEFAULT_HOSTS[OOGABOOGA])
         self.source.set("server")
 
     def _lookup_server(self) -> None:
@@ -314,12 +321,16 @@ class SetupWindow:
         elif names:
             self.models.selection_set(0)
             self.model_var.set(names[0])
-        label = "Ollama" if location.kind == OLLAMA else "llama.cpp"
+        label = KIND_LABELS.get(location.kind, location.kind)
         noun = "model" if len(names) == 1 else "models"
         self.server_note.set(f"{label} at {location.origin} has {len(names)} {noun}.")
 
     def _server_location(self):
         address = self.address_var.get().strip()
+        kind = self.server_kind.get()
+        if not address and kind in DEFAULT_HOSTS:
+            address = DEFAULT_HOSTS[kind]
+            self.address_var.set(address)
         port = None
         if embedded_port(address) is None:
             port_text = self.port_var.get().strip()
@@ -327,7 +338,7 @@ class SetupWindow:
                 if not port_text.isdigit():
                     raise ModelError("Port must be a number from 1 to 65535.")
                 port = int(port_text)
-        return locate_server(address, port=port, kind=self.server_kind.get())
+        return locate_server(address, port=port, kind=kind)
 
     def _on_start(self) -> None:
         try:
@@ -451,7 +462,12 @@ class SetupWindow:
             path = config_path()
             payload = load_saved(path)
             if request.source == "server":
-                preset = "ollama" if request.server_kind == OLLAMA else "custom"
+                if request.server_kind == OLLAMA:
+                    preset = "ollama"
+                elif request.server_kind == OOGABOOGA:
+                    preset = "oogabooga"
+                else:
+                    preset = "custom"
                 model = request.model_name
                 base_url = request.base_url
             elif request.source == "ollama":
