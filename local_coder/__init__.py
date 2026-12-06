@@ -1,3 +1,3 @@
 """A local Linux coding agent with a model picker and a project sandbox."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"

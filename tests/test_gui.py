@@ -131,6 +131,59 @@ class SetupWindowTests(unittest.TestCase):
         self.assertTrue(window.gguf_var.get().endswith("model.gguf"))
         self.assertEqual(window.models.size(), 1)
 
+    def test_api_server_ip_fills_the_model_list(self):
+        project = self.root_path / "work"
+        project.mkdir()
+        started = []
+
+        def names_from_endpoint(location):
+            self.assertEqual(location.host, "192.168.1.20")
+            self.assertEqual(location.port, 11434)
+            self.assertEqual(location.kind, "ollama")
+            return ["qwen2.5-coder:7b"]
+
+        window = SetupWindow(
+            self.window_root,
+            on_start=started.append,
+            saved={},
+            names_from_server=lambda: None,
+            names_from_endpoint=names_from_endpoint,
+        )
+        window.source.set("server")
+        window.server_kind.set("ollama")
+        window.address_var.set("192.168.1.20")
+        window._lookup_server()
+        self.assertEqual(window.models.get(0), "qwen2.5-coder:7b")
+        self.assertEqual(window.model_var.get(), "qwen2.5-coder:7b")
+        self.assertIn("192.168.1.20:11434", window.server_note.get())
+        window.project_var.set(str(project))
+        window.task.insert("1.0", "Create hello.py")
+        window._on_start()
+        request = started[0]
+        self.assertEqual(request.source, "server")
+        self.assertEqual(request.base_url, "http://192.168.1.20:11434/v1")
+        self.assertEqual(request.server_host, "192.168.1.20")
+        self.assertIsNone(request.install)
+        saved = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(saved["api_host"], "192.168.1.20")
+        self.assertEqual(saved["api_port"], 11434)
+        self.assertEqual(saved["api_kind"], "ollama")
+        self.assertEqual(saved["base_url"], "http://192.168.1.20:11434/v1")
+
+    def test_llama_cpp_server_uses_port_8080(self):
+        window = SetupWindow(self.window_root, on_start=lambda request: None, saved={}, names_from_server=lambda: None)
+        self.assertEqual(window.port_var.get(), "11434")
+        window.server_kind.set("llama")
+        window._on_server_kind()
+        self.assertEqual(window.port_var.get(), "8080")
+        window.address_var.set("10.0.0.4")
+        window.project_var.set(str(self.root_path))
+        window.model_var.set("qwen")
+        window.task.insert("1.0", "Create hello.py")
+        request = window.build_request()
+        self.assertEqual(request.base_url, "http://10.0.0.4:8080/v1")
+        self.assertEqual(request.server_kind, "llama")
+
     def test_start_requires_a_project_and_a_task(self):
         window = SetupWindow(self.window_root, on_start=lambda request: None, saved={}, names_from_server=lambda: None)
         with self.assertRaises(SetupError):
